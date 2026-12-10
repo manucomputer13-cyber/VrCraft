@@ -1,0 +1,829 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VrCraft by Emax Studios</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#0b1020;font-family:system-ui,sans-serif;color:#fff}
+  #menu{position:fixed;inset:0;z-index:10;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;background:radial-gradient(#1d2b4f,#0b1020)}
+  #menu h1{margin:0;font-size:46px}
+  #menu .sub{margin:0;opacity:.6;font-size:14px;letter-spacing:.1em;text-transform:uppercase}
+  #menu p{max-width:520px;text-align:center;opacity:.8;line-height:1.4;margin:0}
+  .row{display:flex;gap:12px}
+  button{font-size:20px;padding:14px 24px;border:0;border-radius:12px;background:#3d4a66;color:#fff;cursor:pointer}
+  button.sel{background:#1fbf75}
+  #enter{background:#3d7bff;font-size:26px;padding:18px 40px}
+  #status{min-height:1.4em;color:#ffb3b3}
+</style>
+<script type="importmap">
+{ "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+
+<div id="menu">
+  <h1>VrCraft</h1>
+  <p class="sub">by Emax Studios</p>
+  <p>Scegli la mano su cui portare l'orologio. Funziona con i controller o con il tracciamento delle mani.</p>
+  <div class="row">
+    <button id="hl">Orologio: sinistra</button>
+    <button id="hr">Orologio: destra</button>
+  </div>
+  <button id="enter">Entra in VR</button>
+  <p id="status"></p>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { XRHandModelFactory } from 'three/addons/webxr/XRHandModelFactory.js';
+
+/* ==========================================================
+   SCENA BASE
+   ========================================================== */
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x9fd3ff);
+scene.fog = new THREE.Fog(0x9fd3ff, 25, 70);
+
+const rig = new THREE.Group();          // corpo del giocatore: lo spostiamo noi
+scene.add(rig);
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.05, 200);
+rig.add(camera);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+document.body.appendChild(renderer.domElement);
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x445533, 1.1));
+const sun = new THREE.DirectionalLight(0xffffff, 0.8);
+sun.position.set(5, 10, 4);
+scene.add(sun);
+
+const mat = c => new THREE.MeshLambertMaterial({ color: c });
+const key = (x, y, z) => `${x},${y},${z}`;
+
+/* ==========================================================
+   MONDO A BLOCCHI (voxel)
+   ========================================================== */
+const COLORS = {
+  grass:  { top: 0x6cc04a, side: 0x8b5e34, bottom: 0x6b4526 },
+  dirt:   { top: 0x8b5e34, side: 0x8b5e34, bottom: 0x8b5e34 },
+  stone:  { top: 0x8a8f98, side: 0x8a8f98, bottom: 0x8a8f98 },
+  wall:   { top: 0xc9bfae, side: 0xc9bfae, bottom: 0xc9bfae },
+  log:    { top: 0xc79b5a, side: 0x6e4a25, bottom: 0xc79b5a },
+  leaves: { top: 0x3f9e3f, side: 0x3f9e3f, bottom: 0x3f9e3f },
+};
+const BLOCK_HP = { log: 3, leaves: 1 };   // colpi dell'ascia necessari
+const blocks = new Map();                 // "x,y,z" -> tipo
+const blockHits = new Map();              // "x,y,z" -> colpi subiti
+
+const FACES = [
+  { d: [1, 0, 0],  q: [[1,0,0],[1,1,0],[1,1,1],[1,0,1]], shade: 0.8,  c: 'side' },
+  { d: [-1, 0, 0], q: [[0,0,0],[0,0,1],[0,1,1],[0,1,0]], shade: 0.8,  c: 'side' },
+  { d: [0, 1, 0],  q: [[0,1,0],[0,1,1],[1,1,1],[1,1,0]], shade: 1.0,  c: 'top' },
+  { d: [0, -1, 0], q: [[0,0,0],[1,0,0],[1,0,1],[0,0,1]], shade: 0.55, c: 'bottom' },
+  { d: [0, 0, 1],  q: [[0,0,1],[1,0,1],[1,1,1],[0,1,1]], shade: 0.9,  c: 'side' },
+  { d: [0, 0, -1], q: [[0,0,0],[0,1,0],[1,1,0],[1,0,0]], shade: 0.9,  c: 'side' },
+];
+
+let posArr, nrmArr, colArr;
+function addQuad(p, n, col) {
+  // ordina i vertici perché la faccia guardi verso l'esterno
+  const e1 = new THREE.Vector3().subVectors(p[1], p[0]);
+  const e2 = new THREE.Vector3().subVectors(p[2], p[0]);
+  const flip = e1.cross(e2).dot(new THREE.Vector3(...n)) < 0;
+  const order = flip ? [0, 2, 1, 0, 3, 2] : [0, 1, 2, 0, 2, 3];
+  for (const i of order) {
+    posArr.push(p[i].x, p[i].y, p[i].z);
+    nrmArr.push(...n);
+    colArr.push(col.r, col.g, col.b);
+  }
+}
+
+let worldMesh = null;
+const worldMat = new THREE.MeshLambertMaterial({ vertexColors: true });
+function rebuildWorld() {
+  posArr = []; nrmArr = []; colArr = [];
+  for (const [k, type] of blocks) {
+    const [x, y, z] = k.split(',').map(Number);
+    for (const f of FACES) {
+      if (blocks.has(key(x + f.d[0], y + f.d[1], z + f.d[2]))) continue; // faccia nascosta
+      const col = new THREE.Color(COLORS[type][f.c]).multiplyScalar(f.shade);
+      const p = f.q.map(o => new THREE.Vector3(x + o[0], y + o[1], z + o[2]));
+      addQuad(p, f.d, col);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(posArr, 3));
+  g.setAttribute('normal', new THREE.Float32BufferAttribute(nrmArr, 3));
+  g.setAttribute('color', new THREE.Float32BufferAttribute(colArr, 3));
+  if (worldMesh) { scene.remove(worldMesh); worldMesh.geometry.dispose(); }
+  worldMesh = new THREE.Mesh(g, worldMat);
+  scene.add(worldMesh);
+}
+
+// cella superficiale della colonna: la superficie sta a top+1
+function topAt(x, z) {
+  for (let y = 4; y >= -5; y--) if (blocks.has(key(x, y, z))) return y;
+  return -5;
+}
+const groundAt = (x, z) => topAt(Math.floor(x), Math.floor(z)) + 1;
+
+function terrainTop(x, z) {
+  if (Math.abs(x) <= 5 && Math.abs(z) <= 10) return -1;   // zona piatta al centro
+  return -1 + Math.max(0, Math.round(Math.sin(x * 0.3) * 0.9 + Math.cos(z * 0.25) * 0.9 - 0.9));
+}
+
+const HALF = 20;
+for (let x = -HALF; x < HALF; x++) for (let z = -HALF; z < HALF; z++) {
+  const top = terrainTop(x, z);
+  for (let y = top; y >= -4; y--) {
+    blocks.set(key(x, y, z), y === top ? 'grass' : (y >= top - 2 ? 'dirt' : 'stone'));
+  }
+}
+
+// albero vicino
+const TX = -3, TZ = -5;
+for (let y = 0; y <= 2; y++) blocks.set(key(TX, y, TZ), 'log');
+for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
+  if (!(dx === 0 && dz === 0)) blocks.set(key(TX + dx, 2, TZ + dz), 'leaves');
+  blocks.set(key(TX + dx, 3, TZ + dz), 'leaves');
+}
+
+// piccola casa con vano porta
+for (let x = -2; x <= 2; x++) for (let y = 0; y <= 2; y++) {
+  if (x === 0 && y < 2) continue;
+  blocks.set(key(x, y, -8), 'wall');
+}
+rebuildWorld();
+
+/* ==========================================================
+   PORTA (si apre afferrando la maniglia)
+   ========================================================== */
+const doorPivot = new THREE.Group();
+doorPivot.position.set(0, 0, -7.5);
+const doorMesh = new THREE.Mesh(new THREE.BoxGeometry(1, 2, 0.15), mat(0x6b3f1d));
+doorMesh.position.set(0.5, 1, 0);
+const doorHandle = new THREE.Mesh(new THREE.SphereGeometry(0.05, 12, 12), mat(0xd0d0d0));
+doorHandle.position.set(0.85, 1, 0.12);
+doorPivot.add(doorMesh, doorHandle);
+doorPivot.userData.onUse = () => toggleDoor();
+scene.add(doorPivot);
+let doorOpen = false;
+function toggleDoor() { doorOpen = !doorOpen; }
+function updateDoor(dt) {
+  const target = doorOpen ? -1.9 : 0;
+  doorPivot.rotation.y += (target - doorPivot.rotation.y) * Math.min(1, dt * 5);
+}
+
+/* ==========================================================
+   CASSA APRIBILE (spada e ascia)
+   ========================================================== */
+const chest = new THREE.Group();
+chest.position.set(3.5, 0, -3.5);
+const chestBody = new THREE.Mesh(new THREE.BoxGeometry(1, 0.6, 0.7), mat(0x7a4a22));
+chestBody.position.y = 0.3;
+const lidPivot = new THREE.Group();
+lidPivot.position.set(0, 0.6, -0.35);
+const lidMesh = new THREE.Mesh(new THREE.BoxGeometry(1, 0.2, 0.7), mat(0x8c5a2b));
+lidMesh.position.set(0, 0.1, 0.35);
+lidPivot.add(lidMesh);
+chest.add(chestBody, lidPivot);
+chest.userData.onUse = () => openChest();
+scene.add(chest);
+let chestOpened = false, lidTarget = 0;
+function openChest() {
+  if (chestOpened) return;
+  chestOpened = true;
+  lidTarget = -1.9;
+  spawnPickup(makeSword(), 3.1, 0.02, -2.6);
+  spawnPickup(makeAxe(), 3.9, 0.02, -2.6);
+}
+function updateChest(dt) {
+  lidPivot.rotation.x += (lidTarget - lidPivot.rotation.x) * Math.min(1, dt * 4);
+}
+
+/* ==========================================================
+   ANIMALI (mucche: tre colpi per morire)
+   ========================================================== */
+const animals = [];
+function makeCow(x, z) {
+  const g = new THREE.Group();
+  const white = mat(0xf2f2f2), brown = mat(0x6b4a2a);
+  const body = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.6, 0.5), white);
+  body.position.y = 0.9;
+  const head = new THREE.Mesh(new THREE.BoxGeometry(0.35, 0.35, 0.35), brown);
+  head.position.set(0, 1.15, 0.5);
+  g.add(body, head);
+  for (const [lx, lz] of [[-0.3, 0.2], [0.3, 0.2], [-0.3, -0.2], [0.3, -0.2]]) {
+    const leg = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.6, 0.14), brown);
+    leg.position.set(lx, 0.3, lz);
+    g.add(leg);
+  }
+  g.position.set(x, groundAt(x, z), z);
+  scene.add(g);
+  // materiali propri per il lampo rosso quando viene colpita
+  const mats = [white, brown].map(m => m.clone());
+  body.material = mats[0]; head.material = mats[1];
+  g.children.slice(2).forEach(l => { l.material = mats[1]; });
+  const a = {
+    obj: g, hp: 3, hitCd: 0, flash: 0, dying: 0, timer: 0,
+    vel: new THREE.Vector3(), target: new THREE.Vector3(x, 0, z),
+    home: new THREE.Vector3(x, 0, z), mats,
+  };
+  animals.push(a);
+}
+makeCow(4, -1); makeCow(-2, 4); makeCow(2, 3);
+
+function hitAnimal(a, dir) {
+  if (a.hitCd > 0 || a.dying > 0) return;
+  a.hitCd = 0.4;
+  a.hp--;
+  a.flash = 0.2;
+  a.vel.set(dir.x * 2.5, 0, dir.z * 2.5);
+  if (a.hp <= 0) a.dying = 0.6;
+}
+function updateAnimals(dt) {
+  for (let i = animals.length - 1; i >= 0; i--) {
+    const a = animals[i];
+    if (a.dying > 0) {
+      a.dying -= dt;
+      a.obj.rotation.z += dt * 4;
+      a.obj.scale.multiplyScalar(1 - dt * 2);
+      if (a.dying <= 0) { scene.remove(a.obj); animals.splice(i, 1); }
+      continue;
+    }
+    a.hitCd = Math.max(0, a.hitCd - dt);
+    a.flash = Math.max(0, a.flash - dt);
+    for (const m of a.mats) m.emissive.setRGB(a.flash > 0 ? 0.5 : 0, 0, 0);
+
+    a.timer -= dt;
+    if (a.timer <= 0) {
+      a.timer = 2 + Math.random() * 3;
+      const ang = Math.random() * Math.PI * 2, r = Math.random() * 4;
+      a.target.set(a.home.x + Math.cos(ang) * r, 0, a.home.z + Math.sin(ang) * r);
+    }
+    const dx = a.target.x - a.obj.position.x, dz = a.target.z - a.obj.position.z;
+    const d = Math.hypot(dx, dz);
+    if (d > 0.2) {
+      const s = Math.min(d, 0.8 * dt);
+      a.obj.position.x += (dx / d) * s;
+      a.obj.position.z += (dz / d) * s;
+      a.obj.rotation.y = Math.atan2(dx, dz);
+    }
+    a.obj.position.addScaledVector(a.vel, dt);
+    a.vel.multiplyScalar(Math.max(0, 1 - dt * 6));
+    a.obj.position.y = groundAt(a.obj.position.x, a.obj.position.z);
+  }
+}
+
+/* ==========================================================
+   OGGETTI: spada, ascia, blocco (lungo l'asse Y, punta in userData.tip)
+   ========================================================== */
+function makeSword() {
+  const g = new THREE.Group();
+  g.userData.kind = 'sword';
+  g.userData.tip = new THREE.Vector3(0, 0.85, 0);
+  const blade = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.65, 0.02), mat(0xd8dde6));
+  blade.position.y = 0.5;
+  const guard = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.05, 0.05), mat(0xc9a227));
+  guard.position.y = 0.17;
+  const handle = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 0.16, 8), mat(0x5a3418));
+  handle.position.y = 0.06;
+  g.add(blade, guard, handle);
+  return g;
+}
+function makeAxe() {
+  const g = new THREE.Group();
+  g.userData.kind = 'axe';
+  g.userData.tip = new THREE.Vector3(0.2, 0.7, 0);
+  const handle = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.8, 0.05), mat(0x7a4a22));
+  handle.position.y = 0.35;
+  const head = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.2, 0.04), mat(0x9aa3ad));
+  head.position.set(0.1, 0.7, 0);
+  g.add(handle, head);
+  return g;
+}
+function makeBlockItem() {
+  const g = new THREE.Group();
+  g.userData.kind = 'block';
+  g.add(new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.3, 0.3), mat(0x8a8f98)));
+  return g;
+}
+function makeGlove() {
+  const g = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.05, 0.14), mat(0xe0b08c));
+  g.position.set(0, 0, 0.02);
+  return g;
+}
+
+const pickups = [];
+function spawnPickup(obj, x, y, z) {
+  obj.position.set(x, y, z);
+  obj.rotation.set(0, 0, 0);
+  scene.add(obj);
+  pickups.push(obj);
+}
+function updatePickups(dt) {
+  for (const p of pickups) {
+    const g = groundAt(p.position.x, p.position.z);
+    if (p.position.y > g) p.position.y = Math.max(g, p.position.y - dt * 4);
+  }
+}
+function setHeldPose(obj) {
+  obj.position.set(0, 0, 0);
+  obj.rotation.set(-Math.PI / 2 + 0.25, 0, 0);
+  obj.scale.setScalar(1);
+}
+
+/* ==========================================================
+   INVENTARIO (9 slot, si apre con l'orologio)
+   ========================================================== */
+const inv = new THREE.Group();
+inv.visible = false;
+scene.add(inv);
+inv.add(new THREE.Mesh(
+  new THREE.PlaneGeometry(1.2, 1.25),
+  new THREE.MeshBasicMaterial({ color: 0x111827, transparent: true, opacity: 0.92 })
+));
+const tc = document.createElement('canvas');
+tc.width = 512; tc.height = 96;
+const tctx = tc.getContext('2d');
+tctx.fillStyle = '#fff'; tctx.font = 'bold 56px system-ui';
+tctx.textAlign = 'center'; tctx.textBaseline = 'middle';
+tctx.fillText('INVENTARIO', 256, 48);
+const titleMesh = new THREE.Mesh(
+  new THREE.PlaneGeometry(1.0, 0.19),
+  new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(tc), transparent: true })
+);
+titleMesh.position.set(0, 0.5, 0.01);
+inv.add(titleMesh);
+
+const slots = [];
+for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) {
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(0.3, 0.3), mat(0x243047));
+  m.position.set((c - 1) * 0.36, (1 - r) * 0.36 - 0.1, 0.01);
+  inv.add(m);
+  slots.push({ mesh: m, item: null });
+}
+function putInSlot(s, obj) {
+  s.item = obj;
+  s.mesh.add(obj);
+  obj.position.set(0, 0, 0.03);
+  obj.rotation.set(0, 0, 0);
+  obj.scale.setScalar(0.5);
+}
+putInSlot(slots[0], makeBlockItem());
+
+function toggleInventory() {
+  if (inv.visible) { inv.visible = false; return; }
+  const camPos = camera.getWorldPosition(new THREE.Vector3());
+  const dir = camera.getWorldDirection(new THREE.Vector3());
+  inv.position.copy(camPos).addScaledVector(dir, 0.9);
+  inv.position.y -= 0.25;
+  inv.lookAt(camPos);
+  inv.visible = true;
+}
+
+/* ==========================================================
+   OROLOGIO (sul polso della mano scelta)
+   ========================================================== */
+let watchHand = localStorage.getItem('watchHand') || 'left';
+const watchCanvas = document.createElement('canvas');
+watchCanvas.width = watchCanvas.height = 128;
+const wctx = watchCanvas.getContext('2d');
+const watchTex = new THREE.CanvasTexture(watchCanvas);
+const watch = new THREE.Group();
+const watchCase = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.02, 0.07), mat(0x111111));
+watchCase.position.set(0, 0.02, 0);
+const watchFace = new THREE.Mesh(
+  new THREE.PlaneGeometry(0.06, 0.06),
+  new THREE.MeshBasicMaterial({ map: watchTex })
+);
+watchFace.rotation.x = -Math.PI / 2;
+watchFace.position.set(0, 0.032, 0);
+watch.add(watchCase, watchFace);
+
+function drawWatch(progress) {
+  wctx.fillStyle = '#0d1117'; wctx.fillRect(0, 0, 128, 128);
+  wctx.strokeStyle = '#2a3650'; wctx.lineWidth = 10;
+  wctx.beginPath(); wctx.arc(64, 64, 54, 0, Math.PI * 2); wctx.stroke();
+  if (progress > 0) {
+    wctx.strokeStyle = '#1fbf75';
+    wctx.beginPath(); wctx.arc(64, 64, 54, -Math.PI / 2, -Math.PI / 2 + progress * Math.PI * 2); wctx.stroke();
+  }
+  const d = new Date();
+  const t = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  wctx.fillStyle = '#fff'; wctx.font = 'bold 34px system-ui';
+  wctx.textAlign = 'center'; wctx.textBaseline = 'middle';
+  wctx.fillText(t, 64, 64);
+  watchTex.needsUpdate = true;
+}
+
+let gazeT = 0, gazeLock = false, watchTimer = 0;
+function updateWatch(dt) {
+  if (!H[watchHand]) return;                 // mano non ancora collegata
+  const wp = watchFace.getWorldPosition(new THREE.Vector3());
+  const cp = camera.getWorldPosition(new THREE.Vector3());
+  const cd = camera.getWorldDirection(new THREE.Vector3());
+  const toW = wp.clone().sub(cp);
+  const dist = toW.length();
+  toW.normalize();
+  const ang = toW.angleTo(cd);
+
+  if (gazeLock && ang > 0.6) gazeLock = false;   // serve distogliere lo sguardo prima di riaprire
+  if (!gazeLock && ang < 0.35 && dist < 1.0) gazeT += dt;
+  else gazeT = 0;
+
+  if (gazeT >= 1.5) {
+    toggleInventory();
+    gazeT = 0;
+    gazeLock = true;
+  }
+  watchTimer -= dt;
+  if (watchTimer <= 0) { watchTimer = 0.1; drawWatch(gazeT / 1.5); }
+}
+
+/* ==========================================================
+   SORGENTI DI INPUT: controller o mani
+   Ogni mano (left/right) ha un'entry H[nome] con:
+   obj (controller o mano), grip (dove stanno orologio e oggetti),
+   isHand (true se è tracciamento mani).
+   Se il controller è connesso ha la priorità, altrimenti si usa la mano.
+   ========================================================== */
+const H = {};
+const ctrlByHand = {}, handByHand = {};
+
+// controller
+for (let i = 0; i < 2; i++) {
+  const ctrl = renderer.xr.getController(i);
+  const grip = renderer.xr.getControllerGrip(i);
+  const ray = new THREE.Line(
+    new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0, -4)]),
+    new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.5 })
+  );
+  ray.visible = false;
+  ctrl.add(ray);
+  grip.add(makeGlove());
+  ctrl.userData.ray = ray;
+  ctrl.userData.grip = grip;
+  scene.add(ctrl, grip);
+  ctrl.addEventListener('connected', e => {
+    const hand = e.data.handedness;
+    if (hand !== 'left' && hand !== 'right') return;
+    ctrl.userData.hand = hand;
+    ctrlByHand[hand] = ctrl;
+    ray.visible = true;
+    refreshSources();
+  });
+  ctrl.addEventListener('disconnected', () => {
+    const hand = ctrl.userData.hand;
+    if (hand && ctrlByHand[hand] === ctrl) delete ctrlByHand[hand];
+    ray.visible = false;
+    if (hand) refreshSources();
+  });
+  ctrl.addEventListener('selectstart', () => onTrigger(ctrl, true));
+  ctrl.addEventListener('selectend', () => onTrigger(ctrl, false));
+  ctrl.addEventListener('squeezestart', () => onGrip(ctrl, true));   // tasto esterno = presa
+  ctrl.addEventListener('squeezeend', () => onGrip(ctrl, false));
+}
+
+// mani (tracciamento)
+const xrHandModelFactory = new XRHandModelFactory();
+for (let i = 0; i < 2; i++) {
+  const hd = renderer.xr.getHand(i);
+  scene.add(hd);
+  hd.addEventListener('connected', e => {
+    const hand = e.data.handedness;
+    if (hand !== 'left' && hand !== 'right') return;
+    hd.userData.hand = hand;
+    handByHand[hand] = hd;
+    hd.add(xrHandModelFactory.createHandModel(hd));
+    refreshSources();
+  });
+  hd.addEventListener('disconnected', () => {
+    const hand = hd.userData.hand;
+    if (hand && handByHand[hand] === hd) delete handByHand[hand];
+    if (hand) refreshSources();
+  });
+}
+
+function refreshSources() {
+  for (const name of ['left', 'right']) {
+    const c = ctrlByHand[name], hd = handByHand[name];
+    let src = null;
+    if (c) src = { obj: c, grip: c.userData.grip, isHand: false };
+    else if (hd && hd.joints && hd.joints.wrist) src = { obj: hd, grip: hd.joints.wrist, isHand: true };
+
+    if (!src) {
+      if (H[name] && H[name].held) { scene.attach(H[name].held); pickups.push(H[name].held); }
+      delete H[name];
+      continue;
+    }
+    let h = H[name];
+    if (!h) h = H[name] = { held: null, prevTip: null, hitCd: 0, pinchIdx: false, pinchMid: false };
+    if (h.grip !== src.grip) {               // cambio di sorgente: sposta orologio e oggetto in mano
+      if (h.held) src.grip.attach(h.held);
+      if (name === watchHand) src.grip.add(watch);
+    }
+    h.obj = src.obj;
+    h.grip = src.grip;
+    h.isHand = src.isHand;
+  }
+}
+
+// orologio: se non c'è ancora nessuna mano, lo attacchiamo quando arriva
+function attachWatchIfNeeded() {
+  const h = H[watchHand];
+  if (h && watch.parent !== h.grip) h.grip.add(watch);
+}
+
+const handOf = obj => H[obj.userData.hand];
+
+/* ==========================================================
+   MANI: pizzico indice-pollice = usa (trigger), pizzico medio-pollice = presa (grip)
+   ========================================================== */
+const PINCH_ON = 0.022, PINCH_OFF = 0.04;
+const _p1 = new THREE.Vector3(), _p2 = new THREE.Vector3();
+function pinchDist(hd, a, b) {
+  const A = hd.joints[a], B = hd.joints[b];
+  if (!A || !B) return null;
+  return A.getWorldPosition(_p1).distanceTo(B.getWorldPosition(_p2));
+}
+function updateHands() {
+  for (const name of ['left', 'right']) {
+    const h = H[name];
+    if (!h || !h.isHand) continue;
+    const hd = h.obj;
+    hd.updateMatrixWorld(true);
+
+    const di = pinchDist(hd, 'index-finger-tip', 'thumb-tip');
+    const dm = pinchDist(hd, 'middle-finger-tip', 'thumb-tip');
+    if (di !== null) {
+      if (!h.pinchIdx && di < PINCH_ON) { h.pinchIdx = true; onTrigger(hd, true); }
+      else if (h.pinchIdx && di > PINCH_OFF) { h.pinchIdx = false; onTrigger(hd, false); }
+    }
+    if (dm !== null) {
+      if (!h.pinchMid && dm < PINCH_ON) { h.pinchMid = true; onGrip(hd, true); }
+      else if (h.pinchMid && dm > PINCH_OFF) { h.pinchMid = false; onGrip(hd, false); }
+    }
+  }
+}
+
+/* ==========================================================
+   PRESA (grip)
+   ========================================================== */
+const tmp = new THREE.Vector3();
+function nearestGrabbable(h) {
+  const gp = h.grip.getWorldPosition(new THREE.Vector3());
+  let best = null, bd = 0.22;
+  for (const p of pickups) {
+    const d = p.getWorldPosition(tmp).distanceTo(gp);
+    if (d < bd) { bd = d; best = { obj: p, slot: null }; }
+  }
+  if (inv.visible) {
+    for (const s of slots) {
+      if (!s.item) continue;
+      const d = s.item.getWorldPosition(tmp).distanceTo(gp);
+      if (d < bd) { bd = d; best = { obj: s.item, slot: s }; }
+    }
+  }
+  return best;
+}
+
+function grab(h) {
+  if (h.held) return;
+  const gp = h.grip.getWorldPosition(new THREE.Vector3());
+  if (doorHandle.getWorldPosition(new THREE.Vector3()).distanceTo(gp) < 0.3) { toggleDoor(); return; }
+  const c = nearestGrabbable(h);
+  if (!c) return;
+  if (c.slot) c.slot.item = null;
+  else pickups.splice(pickups.indexOf(c.obj), 1);
+  h.grip.attach(c.obj);
+  setHeldPose(c.obj);
+  h.held = c.obj;
+}
+
+function releaseHeld(h) {
+  const o = h.held;
+  if (!o) return;
+  h.held = null;
+  h.prevTip = null;
+  const gp = h.grip.getWorldPosition(new THREE.Vector3());
+  if (inv.visible) {
+    for (const s of slots) {
+      if (!s.item && s.mesh.getWorldPosition(new THREE.Vector3()).distanceTo(gp) < 0.25) {
+        scene.attach(o);
+        putInSlot(s, o);
+        return;
+      }
+    }
+  }
+  scene.attach(o);
+  o.rotation.set(0, 0, 0);
+  pickups.push(o);
+}
+
+function onGrip(obj, down) {
+  const h = handOf(obj);
+  if (!h) return;
+  if (down) grab(h); else releaseHeld(h);
+}
+
+/* ==========================================================
+   USO (trigger / pizzico indice): piazza, rompi, apri
+   ========================================================== */
+const raycaster = new THREE.Raycaster();
+function aimHit(h) {
+  if (h.isHand) {
+    const tip = h.obj.joints['index-finger-tip'];
+    const meta = h.obj.joints['index-finger-metacarpal'];
+    if (!tip || !meta) return null;
+    const o = tip.getWorldPosition(new THREE.Vector3());
+    const d = o.clone().sub(meta.getWorldPosition(new THREE.Vector3())).normalize();
+    raycaster.set(o, d);
+  } else {
+    raycaster.setFromXRController(h.obj);
+  }
+  raycaster.far = 4;
+  return raycaster.intersectObjects([chest, doorPivot, worldMesh], true)[0] || null;
+}
+function findUse(obj) {
+  while (obj) { if (obj.userData.onUse) return obj; obj = obj.parent; }
+  return null;
+}
+
+function onTrigger(obj, down) {
+  if (!down) return;
+  const h = handOf(obj);
+  if (!h) return;
+  if (h.held) {
+    if (h.held.userData.kind === 'block') placeBlock(h);
+    return;                                         // con le armi il colpo è lo swing
+  }
+  const hit = aimHit(h);
+  if (!hit) return;
+  const use = findUse(hit.object);
+  if (use) { use.userData.onUse(); return; }
+
+  const p = hit.point.clone().addScaledVector(hit.face.normal, -0.01);
+  const k = key(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z));
+  if (blocks.has(k)) {
+    blocks.delete(k); blockHits.delete(k);
+    rebuildWorld();
+  }
+}
+
+function placeBlock(h) {
+  const hit = aimHit(h);
+  if (!hit) return;
+  const p = hit.point.clone().addScaledVector(hit.face.normal, 0.01);
+  const k = key(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z));
+  if (blocks.has(k)) return;
+  blocks.set(k, 'stone');
+  rebuildWorld();
+}
+
+function damageBlock(k) {
+  const type = blocks.get(k);
+  if (!type || !(type in BLOCK_HP)) return;
+  const n = (blockHits.get(k) || 0) + 1;
+  blockHits.set(k, n);
+  if (n >= BLOCK_HP[type]) {
+    blocks.delete(k); blockHits.delete(k);
+    rebuildWorld();
+  }
+}
+
+/* ==========================================================
+   COLPI: spada e ascia con lo swing (velocità della punta)
+   ========================================================== */
+function updateHitting(dt) {
+  for (const name of ['left', 'right']) {
+    const h = H[name];
+    if (!h) continue;
+    h.hitCd = Math.max(0, h.hitCd - dt);
+    if (!h.held || !h.held.userData.tip) { h.prevTip = null; continue; }
+
+    const tip = h.held.localToWorld(h.held.userData.tip.clone());
+    if (!h.prevTip) { h.prevTip = tip.clone(); continue; }
+    const speed = tip.distanceTo(h.prevTip) / Math.max(dt, 1e-3);
+    h.prevTip.copy(tip);
+    if (speed < 1.2 || h.hitCd > 0) continue;
+
+    let hit = false;
+    for (const a of animals) {
+      if (a.dying > 0) continue;
+      const c = a.obj.position.clone().add(new THREE.Vector3(0, 0.8, 0));
+      if (c.distanceTo(tip) < 0.8) {
+        const dir = new THREE.Vector3().subVectors(c, tip); dir.y = 0; dir.normalize();
+        hitAnimal(a, dir);
+        hit = true;
+      }
+    }
+    if (h.held.userData.kind === 'axe') {
+      const k = key(Math.floor(tip.x), Math.floor(tip.y), Math.floor(tip.z));
+      if (blocks.has(k) && BLOCK_HP[blocks.get(k)]) { damageBlock(k); hit = true; }
+    }
+    if (hit) h.hitCd = 0.35;
+  }
+}
+
+/* ==========================================================
+   LOCOMOZIONE: stick sinistro = muoversi, stick destro = girarsi a scatti
+   (con le mani non c'è stick: si può usare il controller sinistro se presente)
+   ========================================================== */
+const fwd = new THREE.Vector3(), right = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0);
+let snapCd = false;
+function handleLocomotion(session, dt) {
+  for (const src of session.inputSources) {
+    const gp = src.gamepad;
+    if (!gp) continue;
+    const ax = gp.axes;
+    if (src.handedness === 'left') {
+      const x = ax[2] || 0, y = ax[3] || 0;
+      if (Math.abs(x) > 0.1 || Math.abs(y) > 0.1) {
+        camera.getWorldDirection(fwd); fwd.y = 0; fwd.normalize();
+        right.crossVectors(fwd, up);
+        const speed = 2.2 * dt;
+        rig.position.addScaledVector(fwd, -y * speed);
+        rig.position.addScaledVector(right, x * speed);
+        rig.position.x = THREE.MathUtils.clamp(rig.position.x, -18, 18);
+        rig.position.z = THREE.MathUtils.clamp(rig.position.z, -18, 18);
+      }
+    } else if (src.handedness === 'right') {
+      const x = ax[2] || 0;
+      if (Math.abs(x) > 0.7 && !snapCd) { rig.rotation.y -= Math.sign(x) * Math.PI / 6; snapCd = true; }
+      if (Math.abs(x) < 0.3) snapCd = false;
+    }
+  }
+}
+
+/* ==========================================================
+   CICLO PRINCIPALE
+   ========================================================== */
+const clock = new THREE.Clock();
+function frame() {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const session = renderer.xr.getSession();
+  if (session) handleLocomotion(session, dt);
+  updateHands();
+  attachWatchIfNeeded();
+  updateAnimals(dt);
+  updatePickups(dt);
+  updateDoor(dt);
+  updateChest(dt);
+  updateHitting(dt);
+  updateWatch(dt);
+  renderer.render(scene, camera);
+}
+renderer.setAnimationLoop(frame);
+
+/* ==========================================================
+   MENU: scelta mano dell'orologio + ingresso in VR
+   ========================================================== */
+const menu = document.getElementById('menu');
+const hlBtn = document.getElementById('hl');
+const hrBtn = document.getElementById('hr');
+const enterBtn = document.getElementById('enter');
+const statusEl = document.getElementById('status');
+
+function setWatchHand(h) {
+  watchHand = h;
+  localStorage.setItem('watchHand', h);
+  hlBtn.classList.toggle('sel', h === 'left');
+  hrBtn.classList.toggle('sel', h === 'right');
+}
+hlBtn.onclick = () => setWatchHand('left');
+hrBtn.onclick = () => setWatchHand('right');
+setWatchHand(watchHand);
+
+enterBtn.onclick = async () => {
+  if (!navigator.xr) {
+    statusEl.textContent = 'WebXR non disponibile: apri la pagina nel browser del Quest 3S.';
+    return;
+  }
+  try {
+    const session = await navigator.xr.requestSession('immersive-vr', {
+      optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking'],
+    });
+    renderer.xr.setReferenceSpaceType('local-floor');
+    await renderer.xr.setSession(session);
+    menu.style.display = 'none';
+    session.addEventListener('end', () => { menu.style.display = 'flex'; });
+  } catch (e) {
+    statusEl.textContent = 'Errore: ' + e.message;
+  }
+};
+</script>
+</body>
+</html>
